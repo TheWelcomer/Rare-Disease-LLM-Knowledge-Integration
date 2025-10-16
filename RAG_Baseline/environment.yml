@@ -1,0 +1,56 @@
+name: recop-rag
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+  - defaults
+
+dependencies:
+  - python=3.10
+  - pip
+
+  # PyTorch and CUDA support
+  - pytorch::pytorch>=2.0.0
+  - pytorch::torchvision
+  - pytorch::torchaudio
+  - pytorch::pytorch-cuda=12.1
+
+  # Core scientific computing
+  - numpy
+  - pandas
+  - scipy
+
+  # Progress bars and utilities
+  - tqdm
+
+  # Pip packages
+  - pip:
+      # LangChain ecosystem
+      - langchain>=0.1.0
+      - langchain-community>=0.0.20
+      - langchain-huggingface>=0.0.1
+
+      # Vector database
+      - chromadb>=0.4.22
+
+      # Embeddings and transformers
+      - sentence-transformers>=2.2.0
+      - transformers>=4.36.0
+      - accelerate>=0.25.0
+
+      # HuggingFace datasets
+      - datasets>=2.16.0
+
+      # Ollama integration
+      - ollama
+
+      # Additional utilities
+      - tiktoken
+      - pypdf
+      - pydantic>=2.0.0
+      - tenacity
+
+      # Optional but recommended
+      - ipython
+      - jupyter
+      - notebook

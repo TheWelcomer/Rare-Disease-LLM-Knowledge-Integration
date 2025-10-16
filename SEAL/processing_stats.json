@@ -1,0 +1,8 @@
+{
+  "total_chunks_attempted": 50,
+  "successfully_processed": 50,
+  "failed_chunks": 87,
+  "total_questions": 350,
+  "avg_questions_per_chunk": 7.0,
+  "avg_chunk_length_words": 185.7
+}
