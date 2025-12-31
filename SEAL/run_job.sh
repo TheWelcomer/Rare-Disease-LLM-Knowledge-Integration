@@ -1,16 +1,16 @@
 #!/bin/bash
-#SBATCH --job-name=grpo_train_short      # Job name for the GRPO training
+#SBATCH --job-name=SEAL      # Job name for the SEAL training
 #SBATCH --partition=gpu,gpu-preempt      # Try 'gpu' first, then 'gpu-preempt'
 #SBATCH --qos=short                      # Use 'short' QOS for higher priority (max 4h)
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=32                # 8 CPUs are good for data loading and evaluation threads
-#SBATCH --mem=80G                        # Ample RAM for the 4B model and dataset
+#SBATCH --cpus-per-task=8                # 8 CPUs are good for data loading and evaluation threads
+#SBATCH --mem=24G                        # Ample RAM for the 4B model and dataset
 #SBATCH --time=03:59:00                  # Max time for 'short' QOS
-#SBATCH --output=logs/grpo_train_short_%j.out # Log output to a 'logs' directory
-#SBATCH --error=logs/grpo_train_short_%j.err  # Log errors to a 'logs' directory
+#SBATCH --output=logs/SEAL_%j.out # Log output to a 'logs' directory
+#SBATCH --error=logs/SEAL_%j.err  # Log errors to a 'logs' directory
 #SBATCH --gpus=1
-#SBATCH --constraint="a100"         # Optimized for modern GPUs which Unsloth/VLLM prefer
+#SBATCH --constraint="l40s"         # Optimized for modern GPUs which Unsloth/VLLM prefer
 
 
 # Job information
@@ -76,16 +76,16 @@ if [ -f "$CONDA_BASE/etc/profile.d/conda.sh" ]; then
     echo "Available environments on compute node:"
     conda env list
 
-    echo "Attempting to activate conda environment: grpo-training"
+    echo "Attempting to activate conda environment: sad_path"
 
     # Try activating by name first
-    if conda activate grpo-training 2>/dev/null; then
-        echo "✅ Successfully activated environment: grpo-training"
+    if conda activate sad_path 2>/dev/null; then
+        echo "✅ Successfully activated environment: sad_path"
     else
         echo "Name-based activation failed, trying path-based activation..."
 
         # Try activating by full path
-        CONDA_ENV_PATH="/work/pi_jaimedavila_umass_edu/dwinkelman_umass_edu/.conda/envs/SEAL"
+        CONDA_ENV_PATH="/work/pi_jaimedavila_umass_edu/dwinkelman_umass_edu/.conda/envs/sad_path"
         if conda activate "$CONDA_ENV_PATH" 2>/dev/null; then
             echo "✅ Successfully activated environment using path: $CONDA_ENV_PATH"
         else
@@ -95,7 +95,7 @@ if [ -f "$CONDA_BASE/etc/profile.d/conda.sh" ]; then
             if [ -f "$CONDA_ENV_PATH/bin/activate" ]; then
                 source "$CONDA_ENV_PATH/bin/activate"
                 export PATH="$CONDA_ENV_PATH/bin:$PATH"
-                export CONDA_DEFAULT_ENV="grpo-training"
+                export CONDA_DEFAULT_ENV="sad_path"
                 export CONDA_PREFIX="$CONDA_ENV_PATH"
                 echo "✅ Activated environment using direct activation"
             else
@@ -237,7 +237,7 @@ echo "==============================================="
 
 # Run the training script
 echo "Starting SEAL training..."
-python trainer.py \
+python trainer.py
 
 # Capture exit code
 exit_code=$?

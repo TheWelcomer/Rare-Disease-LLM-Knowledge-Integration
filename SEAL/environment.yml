@@ -1,4 +1,5 @@
 name: SEAL
+
 channels:
   - pytorch
   - nvidia
@@ -7,50 +8,45 @@ channels:
 
 dependencies:
   # Core Python and CUDA
-  - python=3.11
+  - python=3.12
   - pip
 
-  # PyTorch ecosystem (CUDA-enabled)
-  - pytorch::pytorch
-  - pytorch::torchvision
-  - pytorch::torchaudio
-  - pytorch::pytorch-cuda=12.1
-
   # Scientific computing base
-  - numpy=2.0.2
-  - packaging=24.2
-  - typing-extensions=4.14.0
-  - requests=2.32.3
-  - certifi=2025.4.26
+  - numpy=2.3.4
+  - packaging=25.0
+  - typing-extensions=4.15.0
+  - requests=2.32.5
+  - certifi=2025.10.5
 
-  # Pip dependencies
+  # Pip dependencies - Core only
   - pip:
+    # === PYTORCH ===
+    - torch==2.8.0
+    - torchvision==0.23.0
+    - torchaudio==2.8.0
+
     # === CORE TRAINING FRAMEWORK ===
-    - unsloth==2025.6.2
-    - trl==0.15.2
-    - transformers==4.51.3
-    - accelerate==1.7.0
-    - peft==0.15.2
-    - bitsandbytes==0.46.0
+    - unsloth==2025.10.11
+    - trl==0.23.0
+    - transformers==4.57.1
+    - accelerate==1.11.0
+    - peft==0.17.1
+    - bitsandbytes==0.48.2
 
     # === MODEL & TOKENIZATION ===
-    - huggingface-hub==0.32.4
-    - tokenizers==0.21.1
-    - safetensors==0.5.3
-    - datasets==3.6.0
-    - sentencepiece==0.2.0
+    - huggingface-hub==0.36.0
+    - tokenizers==0.22.1
+    - safetensors==0.6.2
+    - datasets==4.3.0
+    - sentencepiece==0.2.1
 
     # === INFERENCE ENGINE ===
-    - vllm==0.8.5.post1
-
-    # === EVALUATION APIS ===
-    - openai  # Latest compatible version
-    - litellm  # For OpenRouter support
+    - vllm==0.11.0
 
     # === EXPERIMENT TRACKING ===
-    - wandb==0.19.10
+    - wandb==0.22.3
 
-    # === UTILITIES ===
+    # === UTILITIES (let pip resolve versions) ===
     - einops
     - tqdm
     - rich
@@ -60,24 +56,9 @@ dependencies:
     - pyarrow
     - msgpack
     - orjson
-    - python-dotenv  # For .env file support
 
     # === ASYNC & NETWORKING ===
     - aiohttp
     - aiofiles
     - httpx
     - anyio
-
-    # === DEVELOPMENT TOOLS ===
-    - ipython
-    - jupyter
-    - ipdb
-
-    # === DATA PROCESSING ===
-    - pandas
-    - scipy
-    - matplotlib
-
-    # === ADDITIONAL DEPENDENCIES FOR SEAL ===
-    - pyzmq  # For distributed training if needed
-    - protobuf  # For model serialization

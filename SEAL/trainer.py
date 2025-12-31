@@ -1,11 +1,18 @@
-# seal_single_gpu_unsloth.py
+# trainer.py - SEAL "KNOWLEDGE INCORPORATION" (FUNDAMENTAL FIX)
+# Strategy: Synthetic Data Generation (Self-QA) -> Fine-tuning
+# Dataset: The-Welcomer/SEAL
+
 import torch
 import os
 import json
 import statistics
 import shutil
+import random
+import ast
+import re
 from pathlib import Path
-from datasets import load_dataset
+from collections import defaultdict
+from datasets import Dataset, load_dataset
 from unsloth import FastLanguageModel
 from vllm import LLM, SamplingParams
 from vllm.lora.request import LoRARequest
@@ -21,104 +28,91 @@ load_dotenv()
 # ══════════════════════════════════════════════════════════════
 
 MODEL_NAME = "unsloth/Qwen3-4B-Instruct-2507"
-DEVICE = "cuda"
-OUTPUT_DIR = Path("results/seal_unsloth")
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_DIR = Path("results_seal_fundamental")
 
-# OpenRouter configuration
+# Grading Config
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-GRADING_MODEL = "google/gemini-2.0-flash-exp:free"  # Fast and free
+GRADING_MODEL = "google/gemini-2.5-flash-preview-09-2025"
 
 # ReSTEM hyperparameters
-NUM_RESTEM_ITERATIONS = 2
-BATCH_SIZE = 10  # Articles per ReSTEM iteration
-K_SAMPLES = 5  # Self-edits per article
+NUM_RESTEM_ITERATIONS = 20
+BATCH_SIZE = 10
+K_SAMPLES = 8  # Exploration width
 
-# LoRA hyperparameters (for inner loop)
+# Inner Loop (Adaptation)
 LORA_RANK = 32
-LORA_ALPHA = 64
-LORA_DROPOUT = 0.1
-FINETUNE_EPOCHS = 10
-FINETUNE_LR = 1e-3
+INNER_EPOCHS = 4  # Higher epochs to force memorization of the specific facts
+INNER_LR = 2e-4  # Aggressive LR for knowledge injection
+INNER_BATCH_SIZE = 4
 
-# vLLM sampling parameters
-MAX_SEQ_LENGTH = 2048
-MAX_PROMPT_LENGTH = 1500
-MAX_COMPLETION_LENGTH = MAX_SEQ_LENGTH - MAX_PROMPT_LENGTH
+# Policy Update (Meta-Learning)
+POLICY_EPOCHS = 1
+POLICY_LR = 1e-5
+MIN_BUFFER_SIZE = 10  # Wait until we have enough successes to train policy
 
-# ══════════════════════════════════════════════════════════════
-# INITIALIZE OPENROUTER CLIENT
-# ══════════════════════════════════════════════════════════════
-
-openrouter_client = OpenAI(
-    base_url="https://openrouter.ai/api/v1",
-    api_key=OPENROUTER_API_KEY
-)
+# Generation
+MAX_SEQ_LENGTH = 4096
+SELF_EDIT_TEMP = 0.8  # High temp to encourage diverse Q&A generation
 
 # ══════════════════════════════════════════════════════════════
-# LOAD DATA
+# GLOBAL OBJECTS
 # ══════════════════════════════════════════════════════════════
 
-print("Loading dataset from HuggingFace...")
-SOURCE_REPO = "The-Welcomer/SEAL"
-dataset = load_dataset(SOURCE_REPO, split="train")
-
-# Convert to list of dictionaries
-rare_disease_data = []
-for item in dataset:
-    rare_disease_data.append({
-        "title": item.get("title", "Unknown"),
-        "context": item["context"],
-        "questions": item["questions"]
-    })
-
-print(f"Loaded {len(rare_disease_data)} articles")
-
-# ══════════════════════════════════════════════════════════════
-# LOAD BASE MODEL WITH UNSLOTH
-# ══════════════════════════════════════════════════════════════
-
-print("Loading base model with Unsloth...")
-base_model, tokenizer = FastLanguageModel.from_pretrained(
-    model_name=MODEL_NAME,
-    max_seq_length=MAX_SEQ_LENGTH,
-    dtype=None,
-    load_in_4bit=True,
-)
-
-# Apply chat template
-tokenizer = get_chat_template(
-    tokenizer,
-    chat_template="qwen3-instruct",
-)
-
-print(f"Model loaded successfully")
-
-# Initialize vLLM engine for fast inference
-print("Initializing vLLM engine for inference...")
-vllm_model = LLM(
-    model=MODEL_NAME,
-    tensor_parallel_size=1,
-    max_model_len=MAX_SEQ_LENGTH,
-    gpu_memory_utilization=0.7,
-    enable_lora=True,
-)
+openrouter_client = None
+vllm_model = None
+tokenizer = None
+base_model = None
+replay_buffer = []
 
 
 # ══════════════════════════════════════════════════════════════
-# GRADING FUNCTION (OpenRouter only)
+# 1. PARSING & GRADING
 # ══════════════════════════════════════════════════════════════
 
-def grade_answer(answer, ground_truth):
-    """Grade answer using OpenRouter"""
+def parse_synthetic_qa(text):
+    """
+    Robustly parses the model's generated Q&A pairs.
+    Expects format:
+    Q: ...
+    A: ...
+    """
+    pairs = []
+    # Split by "Q:" or "Question:" markers
+    segments = re.split(r'(?:^|\n)(?:Q|Question)\d*[:\.]', text)
 
-    prompt = f"""Grade this medical answer.
+    for seg in segments:
+        if not seg.strip(): continue
 
-Expected: {ground_truth}
-Student: {answer}
+        # Look for the Answer part
+        parts = re.split(r'(?:^|\n)(?:A|Answer)\d*[:\.]', seg)
+        if len(parts) == 2:
+            q = parts[0].strip()
+            a = parts[1].strip()
+            if q and a:
+                pairs.append((q, a))
 
-Is the student answer medically correct? Consider synonyms and abbreviations.
-Respond with only 'yes' or 'no'."""
+    return pairs
+
+
+def grade_answer(predicted, ground_truth):
+    """
+    Semantic grading. Checks if the prediction implies the truth.
+    """
+    # 1. Exact/Substring match (Fast path)
+    if ground_truth.lower() in predicted.lower():
+        return True
+
+    # 2. LLM Grading (Semantic path)
+    prompt = f"""Task: Grade a student's answer.
+
+Gold Fact: {ground_truth}
+Student Answer: {predicted}
+
+Is the Student Answer factually consistent with the Gold Fact? 
+Allow for synonyms (e.g. "Decreased" == "Reduced"). 
+If the student answer is vague or wrong, say NO.
+
+Reply ONLY with 'yes' or 'no'."""
 
     try:
         response = openrouter_client.chat.completions.create(
@@ -130,104 +124,100 @@ Respond with only 'yes' or 'no'."""
         result = response.choices[0].message.content.strip().lower()
         return 'yes' in result
     except Exception as e:
-        print(f"  Grading API error: {e}")
-        # Fallback to string matching
-        return ground_truth.lower() in answer.lower()
+        print(f"  [Grading Error]: {e}")
+        return False
 
 
 # ══════════════════════════════════════════════════════════════
-# HELPER FUNCTIONS
+# 2. CORE SEAL FUNCTIONS
 # ══════════════════════════════════════════════════════════════
 
-def generate_self_edit(lora_path, context, title):
-    """Generate self-edit using vLLM"""
+def get_policy_prompt(context_text):
+    """
+    The Policy's job is to act as a Teacher: Create the Training Data.
+    """
+    return f"""Read the medical text below carefully:
 
-    messages = [
-        {"role": "user", "content": f"""List key medical facts from this text.
+{context_text}
 
-Title: {title}
-Text: {context}
+---
+Task: Generate 10 specific Question-Answer pairs based *strictly* on the text above. 
+Focus on extracting atomic facts: drug names, gene mutations, percentages, years, and symptoms.
+Avoid generic summaries.
 
-Key facts:
-1."""}
-    ]
+Format your response exactly like this:
+Q: [Question]
+A: [Short, precise answer]
+Q: [Next Question]
+A: [Next Answer]
+..."""
 
-    prompt = tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=True
-    )
+
+def generate_synthetic_data(lora_path, context_text):
+    """
+    Policy Action: Generate the synthetic training data (Self-QA).
+    """
+    prompt_str = get_policy_prompt(context_text)
+    messages = [{"role": "user", "content": prompt_str}]
+    prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
 
     sampling_params = SamplingParams(
-        temperature=0.7,
-        top_p=0.8,
-        top_k=20,
-        max_tokens=500,
-        stop=["<|im_end|>"],
+        temperature=SELF_EDIT_TEMP,
+        top_p=0.95,
+        max_tokens=1500,  # Allow space for many pairs
+        stop=["<|im_end|>"]
     )
 
     lora_request = None
     if lora_path and os.path.exists(lora_path):
         lora_request = LoRARequest("policy_lora", 1, lora_path)
 
-    outputs = vllm_model.generate(
-        [prompt],
-        sampling_params=sampling_params,
-        lora_request=lora_request
-    )
+    outputs = vllm_model.generate([prompt], sampling_params=sampling_params, lora_request=lora_request)
+    output_text = outputs[0].outputs[0].text.strip()
 
-    self_edit = outputs[0].outputs[0].text.strip()
-
-    if "Key facts:" in self_edit:
-        self_edit = self_edit.split("Key facts:")[-1].strip()
-
-    return self_edit
+    # Parse immediately to verify we got structured data
+    pairs = parse_synthetic_qa(output_text)
+    return output_text, pairs
 
 
-def inner_loop_finetune(self_edit, title, context, iteration_id):
-    """Inner loop: Fine-tune on self-edit using Unsloth"""
+def inner_loop_finetune(qa_pairs, iteration_id):
+    """
+    The Adaptation Step: Fine-tune on the SYNTHETIC Q&A pairs.
+    This aligns the training objective with the evaluation objective.
+    """
+    if not qa_pairs:
+        return None
 
-    # Prepare training text
-    training_texts = []
+    # Construct SFT dataset from pairs
+    # User asks Q -> Model answers A
+    formatted_samples = []
+    for q, a in qa_pairs:
+        text = tokenizer.apply_chat_template([
+            {"role": "user", "content": q},
+            {"role": "assistant", "content": a}
+        ], tokenize=False, add_generation_prompt=False)
+        formatted_samples.append({"text": text})
 
-    lines = [line.strip() for line in self_edit.split('\n') if line.strip()]
-    for line in lines[:15]:
-        training_texts.append(f"{title}\n{line}")
+    # Oversample if we have few pairs to ensure gradient steps happen
+    if len(formatted_samples) < 4:
+        formatted_samples = formatted_samples * 4
 
-    training_texts.append(f"{title}\n{context}")
+    train_dataset = Dataset.from_list(formatted_samples)
 
-    # Convert to chat format
-    formatted_texts = []
-    for text in training_texts:
-        messages = [
-            {"role": "user", "content": f"Memorize: {text}"},
-            {"role": "assistant", "content": "Understood and memorized."}
-        ]
-        formatted_text = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=False
-        )
-        formatted_texts.append({"text": formatted_text})
-
-    from datasets import Dataset
-    train_dataset = Dataset.from_list(formatted_texts)
-
-    # Add LoRA adapters
+    # Init PEFT model
     model_with_lora = FastLanguageModel.get_peft_model(
         base_model,
         r=LORA_RANK,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
-                        "gate_proj", "up_proj", "down_proj"],
-        lora_alpha=LORA_ALPHA,
-        lora_dropout=LORA_DROPOUT,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        lora_alpha=LORA_RANK * 2,
+        lora_dropout=0.05,
         bias="none",
         use_gradient_checkpointing="unsloth",
         random_state=3407,
     )
 
-    output_subdir = OUTPUT_DIR / f"inner_loop_{iteration_id}"
-    output_subdir.mkdir(exist_ok=True)
+    output_subdir = OUTPUT_DIR / f"inner_{iteration_id}"
+    output_subdir.mkdir(exist_ok=True, parents=True)
 
     trainer = SFTTrainer(
         model=model_with_lora,
@@ -235,267 +225,190 @@ def inner_loop_finetune(self_edit, title, context, iteration_id):
         train_dataset=train_dataset,
         args=SFTConfig(
             dataset_text_field="text",
-            per_device_train_batch_size=1,
-            gradient_accumulation_steps=2,
-            num_train_epochs=FINETUNE_EPOCHS,
-            learning_rate=FINETUNE_LR,
-            logging_steps=5,
+            per_device_train_batch_size=INNER_BATCH_SIZE,
+            gradient_accumulation_steps=1,
+            num_train_epochs=INNER_EPOCHS,
+            learning_rate=INNER_LR,
+            logging_steps=1,
             optim="adamw_8bit",
-            weight_decay=0.01,
-            lr_scheduler_type="linear",
-            seed=3407,
+            weight_decay=0.0,
+            lr_scheduler_type="constant",
             output_dir=str(output_subdir),
             save_strategy="no",
             report_to="none",
         ),
     )
 
-    print(f"  Fine-tuning on {len(training_texts)} sequences...")
     trainer.train()
-
     lora_path = output_subdir / "lora_adapter"
     model_with_lora.save_pretrained(str(lora_path))
+
+    del trainer, model_with_lora
+    torch.cuda.empty_cache()
 
     return str(lora_path)
 
 
-def evaluate_model_vllm(lora_path, questions):
-    """Evaluate model on questions using vLLM + OpenRouter grading"""
-
-    # Prepare prompts
-    prompts = []
-    for q in questions:
-        messages = [
-            {"role": "user", "content": f"Question: {q['question']}\nAnswer:"}
-        ]
-        prompt = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True
-        )
-        prompts.append(prompt)
-
-    # Generate answers
-    sampling_params = SamplingParams(
-        temperature=0.1,
-        top_p=0.8,
-        top_k=20,
-        max_tokens=50,
-        stop=["<|im_end|>", "\n"],
-    )
-
-    lora_request = None
-    if lora_path and os.path.exists(lora_path):
-        lora_request = LoRARequest("eval_lora", 1, lora_path)
-
-    outputs = vllm_model.generate(
-        prompts,
-        sampling_params=sampling_params,
-        lora_request=lora_request
-    )
-
-    # Grade answers using OpenRouter
+def evaluate_model(lora_path, eval_questions, verbose=False):
+    """
+    Evaluate on the Ground Truth questions.
+    """
     correct = 0
-    for i, output in enumerate(outputs):
-        answer = output.outputs[0].text.strip()
-        ground_truth = questions[i]['answer']
+    total = len(eval_questions)
+    if total == 0: return 0.0
 
-        if grade_answer(answer, ground_truth):
+    for item in eval_questions:
+        q_text = item['question']
+        gold = item['answer']
+
+        # Prompt for the Answer (No Context provided!)
+        messages = [{"role": "user", "content": q_text}]
+        prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+
+        sampling_params = SamplingParams(temperature=0.0, max_tokens=100, stop=["<|im_end|>"])
+
+        lora_req = LoRARequest("eval", 1, lora_path) if lora_path else None
+
+        outputs = vllm_model.generate([prompt], sampling_params=sampling_params, lora_request=lora_req)
+        pred = outputs[0].outputs[0].text.strip()
+
+        if grade_answer(pred, gold):
             correct += 1
-
-    return correct / len(questions) if questions else 0
-
-
-# ══════════════════════════════════════════════════════════════
-# COMPUTE BASELINE
-# ══════════════════════════════════════════════════════════════
-
-print("\n" + "=" * 60)
-print("COMPUTING BASELINE (No fine-tuning)")
-print("=" * 60)
-
-baseline_accuracies = []
-for article in rare_disease_data[:BATCH_SIZE]:
-    acc = evaluate_model_vllm(None, article['questions'])
-    baseline_accuracies.append(acc)
-    print(f"{article['title']}: {acc:.2%}")
-
-baseline_mean = statistics.mean(baseline_accuracies)
-print(f"\nBaseline mean accuracy: {baseline_mean:.2%}")
-
-# ══════════════════════════════════════════════════════════════
-# RESTEM TRAINING LOOP
-# ══════════════════════════════════════════════════════════════
-
-current_policy_lora = None
-
-for restem_iter in range(NUM_RESTEM_ITERATIONS):
-    print("\n" + "=" * 60)
-    print(f"ReSTEM ITERATION {restem_iter + 1}/{NUM_RESTEM_ITERATIONS}")
-    print("=" * 60)
-
-    import random
-
-    batch = random.sample(rare_disease_data, min(BATCH_SIZE, len(rare_disease_data)))
-
-    best_samples = []
-
-    for article_idx, article in enumerate(batch):
-        print(f"\nArticle {article_idx + 1}/{len(batch)}: {article['title']}")
-
-        self_edits = []
-        accuracies = []
-
-        for k in range(K_SAMPLES):
-            print(f"  Sample {k + 1}/{K_SAMPLES}...")
-
-            self_edit = generate_self_edit(
-                current_policy_lora,
-                article['context'],
-                article['title']
-            )
-            print(f"  Generated self-edit ({len(self_edit)} chars)")
-
-            lora_path = inner_loop_finetune(
-                self_edit,
-                article['title'],
-                article['context'],
-                f"iter{restem_iter}_art{article_idx}_sample{k}"
-            )
-
-            accuracy = evaluate_model_vllm(lora_path, article['questions'])
-            print(f"  Accuracy: {accuracy:.2%}")
-
-            self_edits.append(self_edit)
-            accuracies.append(accuracy)
-
-            shutil.rmtree(lora_path, ignore_errors=True)
-
-        best_idx = accuracies.index(max(accuracies))
-        best_self_edit = self_edits[best_idx]
-        best_accuracy = accuracies[best_idx]
-
-        print(f"\n  Best accuracy: {best_accuracy:.2%} (sample {best_idx + 1})")
-
-        if best_accuracy > baseline_mean:
-            messages = [
-                {"role": "user",
-                 "content": f"Generate key medical facts about: {article['title']}\n{article['context']}"},
-                {"role": "assistant", "content": best_self_edit}
-            ]
-            formatted_text = tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=False
-            )
-
-            best_samples.append({"text": formatted_text})
-            print(f"  ✓ Keeping this sample")
+            if verbose: print(f"  ✓ Q: {q_text[:40]}... | A: {pred}")
         else:
-            print(f"  ✗ Discarding")
+            if verbose: print(f"  ✗ Q: {q_text[:40]}... | Pred: {pred} | Gold: {gold}")
 
-    # M-STEP
-    if best_samples:
-        print(f"\n{'=' * 60}")
-        print(f"M-STEP: Fine-tuning policy on {len(best_samples)} samples")
-        print(f"{'=' * 60}")
+    return correct / total
 
-        from datasets import Dataset
-
-        sft_dataset = Dataset.from_list(best_samples)
-
-        policy_model = FastLanguageModel.get_peft_model(
-            base_model,
-            r=LORA_RANK,
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
-                            "gate_proj", "up_proj", "down_proj"],
-            lora_alpha=LORA_ALPHA,
-            lora_dropout=LORA_DROPOUT,
-            bias="none",
-            use_gradient_checkpointing="unsloth",
-            random_state=3407,
-        )
-
-        policy_output_dir = OUTPUT_DIR / f"policy_iter_{restem_iter}"
-        policy_output_dir.mkdir(exist_ok=True)
-
-        trainer = SFTTrainer(
-            model=policy_model,
-            tokenizer=tokenizer,
-            train_dataset=sft_dataset,
-            args=SFTConfig(
-                dataset_text_field="text",
-                per_device_train_batch_size=1,
-                gradient_accumulation_steps=4,
-                num_train_epochs=2,
-                learning_rate=2e-5,
-                logging_steps=1,
-                optim="adamw_8bit",
-                output_dir=str(policy_output_dir),
-                save_strategy="no",
-                report_to="none",
-            ),
-        )
-
-        trainer.train()
-
-        current_policy_lora = str(policy_output_dir / "policy_lora")
-        policy_model.save_pretrained(current_policy_lora)
-
-        print("✓ Policy updated")
-    else:
-        print("\n⚠ No samples better than baseline")
 
 # ══════════════════════════════════════════════════════════════
-# FINAL EVALUATION
+# MAIN LOOP
 # ══════════════════════════════════════════════════════════════
 
-print("\n" + "=" * 60)
-print("FINAL EVALUATION")
-print("=" * 60)
+if __name__ == "__main__":
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    openrouter_client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=OPENROUTER_API_KEY)
 
-final_accuracies = []
-for article in rare_disease_data[:20]:
-    self_edit = generate_self_edit(
-        current_policy_lora,
-        article['context'],
-        article['title']
+    # 1. Load Data
+    print("Loading Dataset...")
+    ds = load_dataset("The-Welcomer/SEAL", split="train")
+    dataset = []
+    for row in ds:
+        try:
+            qs = row['questions']
+            if isinstance(qs, str): qs = ast.literal_eval(qs)
+            if qs: dataset.append({"chunk": row['chunk'], "questions": qs})
+        except:
+            continue
+
+    # Shuffle and limit
+    random.shuffle(dataset)
+    dataset = dataset[:100]
+    print(f"Loaded {len(dataset)} chunks.")
+
+    # 2. Setup Models
+    print("Initializing Models...")
+    base_model, tokenizer = FastLanguageModel.from_pretrained(
+        model_name=MODEL_NAME, max_seq_length=MAX_SEQ_LENGTH, dtype=None, load_in_4bit=True
+    )
+    tokenizer = get_chat_template(tokenizer, chat_template="qwen3-instruct")
+
+    vllm_model = LLM(
+        model=MODEL_NAME, tensor_parallel_size=1, max_model_len=MAX_SEQ_LENGTH,
+        gpu_memory_utilization=0.5, enable_lora=True, max_lora_rank=LORA_RANK, disable_log_stats=True
     )
 
-    lora_path = inner_loop_finetune(
-        self_edit,
-        article['title'],
-        article['context'],
-        f"final_eval_{article['title']}"
-    )
+    current_policy_lora = None
 
-    accuracy = evaluate_model_vllm(lora_path, article['questions'])
-    final_accuracies.append(accuracy)
+    # 3. Training Loop
+    for iteration in range(NUM_RESTEM_ITERATIONS):
+        print(f"\n=== Iteration {iteration + 1} ===")
 
-    print(f"{article['title']}: {accuracy:.2%}")
+        batch_start = (iteration * BATCH_SIZE) % len(dataset)
+        batch = dataset[batch_start: batch_start + BATCH_SIZE]
 
-    shutil.rmtree(lora_path, ignore_errors=True)
+        for i, case in enumerate(batch):
+            print(f"\nCase {i + 1}: {case['chunk'][:60]}...")
 
-final_mean = statistics.mean(final_accuracies)
+            best_score = -1.0
+            best_edit_text = None
 
-print(f"\n{'=' * 60}")
-print("RESULTS SUMMARY")
-print(f"{'=' * 60}")
-print(f"Baseline accuracy:  {baseline_mean:.2%}")
-print(f"Final accuracy:     {final_mean:.2%}")
-print(f"Improvement:        {final_mean - baseline_mean:+.2%}")
+            # --- EXPLORATION ---
+            for k in range(K_SAMPLES):
+                # 1. Generate Synthetic Data (Policy Step)
+                edit_text, qa_pairs = generate_synthetic_data(current_policy_lora, case['chunk'])
 
-results = {
-    'baseline_accuracy': baseline_mean,
-    'final_accuracy': final_mean,
-    'improvement': final_mean - baseline_mean,
-    'num_restem_iterations': NUM_RESTEM_ITERATIONS,
-    'batch_size': BATCH_SIZE,
-    'k_samples': K_SAMPLES,
-    'grading_model': GRADING_MODEL,
-}
+                if len(qa_pairs) == 0:
+                    continue  # Skip failed generations
 
-with open(OUTPUT_DIR / 'results.json', 'w') as f:
-    json.dump(results, f, indent=2)
+                # 2. Fine-tune on Synthetic Data (Inner Loop)
+                lora_path = inner_loop_finetune(qa_pairs, f"it{iteration}_c{i}_k{k}")
 
-print(f"\nResults saved to {OUTPUT_DIR / 'results.json'}")
+                # 3. Verify on Ground Truth (Evaluation)
+                score = evaluate_model(lora_path, case['questions'], verbose=False)
+
+                # Cleanup
+                if lora_path: shutil.rmtree(lora_path, ignore_errors=True)
+
+                if score > best_score:
+                    best_score = score
+                    best_edit_text = edit_text
+
+                print(f"  Sample {k}: {len(qa_pairs)} pairs -> Score: {score:.1%}")
+
+                if score == 1.0: break  # Early exit on perfect score
+
+            # --- SELECTION ---
+            # Threshold > 0.0 allows us to bootstrap from ANY partial success
+            if best_score > 0.0 and best_edit_text:
+                print(f"  -> SUCCESS! Adding to buffer (Score: {best_score:.1%})")
+
+                # Save the "Prompt -> Good Output" pair for policy training
+                prompt = get_policy_prompt(case['chunk'])
+                formatted = tokenizer.apply_chat_template([
+                    {"role": "user", "content": prompt},
+                    {"role": "assistant", "content": best_edit_text}
+                ], tokenize=False, add_generation_prompt=False)
+
+                replay_buffer.append({"text": formatted})
+            else:
+                print("  -> Failure. No learning signal found.")
+
+        # 4. POLICY UPDATE
+        print(f"Buffer Size: {len(replay_buffer)}")
+
+        if len(replay_buffer) >= MIN_BUFFER_SIZE:
+            print(">>> Updating Policy...")
+
+            # Train on EVERYTHING in the buffer (Replay) to fix forgetting
+            train_data = Dataset.from_list(replay_buffer)
+
+            # Reset Policy Adapter (Fresh start on accumulated data)
+            policy_model = FastLanguageModel.get_peft_model(
+                base_model, r=LORA_RANK,
+                target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+                lora_alpha=LORA_RANK, lora_dropout=0.05, bias="none", use_gradient_checkpointing="unsloth",
+                random_state=3407
+            )
+
+            policy_out = OUTPUT_DIR / f"policy_it{iteration}"
+            trainer = SFTTrainer(
+                model=policy_model, tokenizer=tokenizer, train_dataset=train_data,
+                args=SFTConfig(
+                    dataset_text_field="text",
+                    per_device_train_batch_size=4,
+                    gradient_accumulation_steps=2,
+                    num_train_epochs=POLICY_EPOCHS,
+                    learning_rate=POLICY_LR,
+                    optim="adamw_8bit",
+                    output_dir=str(policy_out),
+                    report_to="none"
+                )
+            )
+            trainer.train()
+            current_policy_lora = str(policy_out / "policy_lora")
+            policy_model.save_pretrained(current_policy_lora)
+
+            del trainer, policy_model
+            torch.cuda.empty_cache()
+            print(f">>> Policy Updated: {current_policy_lora}")
